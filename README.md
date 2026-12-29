@@ -28,9 +28,14 @@ c := xwire.New(xwire.Join(
 ))
 ```
 
-- Requests take turns, the least recently used token first.
-- A rate-limited token rests until X lifts the limit, for that kind of request
-  only. When all are limited, limits of up to a minute are waited for; otherwise
+- The rate limits of the tokens add up. X counts them per token and kind of
+  request and reports what is left; each new task goes to the token with the
+  fewest requests under way, then to the one with the most left.
+- The pages of one timeline stay on one token. When it runs out, the next one
+  goes on from the same cursor, without waiting.
+- Calls run in parallel when you make them in parallel: `Client` is safe for
+  that.
+- A token without requests left rests until X lifts the limit. When all are limited, limits of up to a minute are waited for; otherwise
   the call returns a `*RateLimitError` with the time the first one lifts.
 - A token X rejects, or whose account is locked, is left out for an hour.
 - Sources are read again every 10 minutes, and sooner when no token works. When

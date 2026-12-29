@@ -518,7 +518,7 @@ func (c *Client) UserByID(ctx context.Context, id string) (*User, error) {
 
 func (c *Client) user(ctx context.Context, who, op string, vars map[string]any) (*User, error) {
 	var out *User
-	err := c.query(ctx, op, vars, userFeatures, map[string]bool{"withAuxiliaryUserLabels": true}, false, func(body []byte) (err error) {
+	err := c.query(ctx, op, "", vars, userFeatures, map[string]bool{"withAuxiliaryUserLabels": true}, false, func(body []byte) (err error) {
 		out, err = parseUser(who, body)
 		return err
 	})
@@ -597,7 +597,7 @@ func (c *Client) timeline(ctx context.Context, op string, vars map[string]any, c
 		vars["cursor"] = cursor
 	}
 	var page *Page
-	err := c.query(ctx, op, vars, timelineFeatures, map[string]bool{"withArticlePlainText": false}, first, func(body []byte) (err error) {
+	err := c.query(ctx, op, fmt.Sprint(op, " ", vars["userId"]), vars, timelineFeatures, map[string]bool{"withArticlePlainText": false}, first, func(body []byte) (err error) {
 		page, err = parseTimeline(body)
 		return err
 	})

@@ -1,8 +1,10 @@
 package xwire
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"time"
 )
@@ -22,15 +24,31 @@ type session struct {
 	csrf    string
 	guest   string // the guest token, for a guest
 	used    time.Time
-	refused time.Time            // when X last refused it
-	why     error                // ErrAuth or ErrLocked
-	limited map[string]time.Time // operation → when its limit lifts
+	refused time.Time        // when X last refused it
+	why     error            // ErrAuth or ErrLocked
+	busy    int              // requests under way
+	quota   map[string]quota // by operation, as X counts them
+}
+
+// quota is what X last said is left of a rate limit.
+type quota struct {
+	left  int
+	reset time.Time
+}
+
+// left is how many requests of op the token has, as far as known. A fresh
+// one counts as full. The caller holds s.mu.
+func (s *session) left(op string, now time.Time) int {
+	if q, ok := s.quota[op]; ok && q.reset.After(now) {
+		return q.left
+	}
+	return math.MaxInt
 }
 
 func newSession(t Token) *session {
 	// ct0 is a double-submit CSRF token: X only checks that the cookie and
 	// the header agree, so a random one does until X sets its own.
-	return &session{token: t, csrf: randomHex(16), limited: map[string]time.Time{}}
+	return &session{token: t, csrf: randomHex(16), quota: map[string]quota{}}
 }
 
 func (s *session) ct0() string {
@@ -51,13 +69,25 @@ func (s *session) refuse(why error) {
 	s.mu.Unlock()
 }
 
-func (s *session) limit(op string, until time.Time) {
+// setQuota notes what is left. Answers to concurrent requests come in any
+// order, so within a window the count only goes down.
+func (s *session) setQuota(op string, left int, reset time.Time) {
 	s.mu.Lock()
-	s.limited[op] = until
+	defer s.mu.Unlock()
+	if q, ok := s.quota[op]; ok && q.reset.After(time.Now()) && !reset.After(q.reset) {
+		left = min(left, q.left)
+		reset = q.reset
+	}
+	s.quota[op] = quota{left, reset}
+}
+
+func (s *session) release() {
+	s.mu.Lock()
+	s.busy--
 	s.mu.Unlock()
 }
 
-// pool hands out sessions, the least recently used first.
+// pool spreads requests over the sessions so that their rate limits add up.
 type pool struct {
 	source Source
 	warn   func(msg string, args ...any)
@@ -65,6 +95,7 @@ type pool struct {
 	mu       sync.Mutex
 	sessions []*session
 	loaded   time.Time // the last try, good or not
+	tasks    map[string]task
 }
 
 // refresh reads the source again when it is due, or when force is set and
@@ -115,9 +146,20 @@ func (p *pool) refresh(ctx context.Context, force bool) (bool, error) {
 	return true, nil
 }
 
-// pick returns a session that can run op, or why there is none. With first
-// set only the first token counts.
-func (p *pool) pick(op string, first bool) (*session, error) {
+// task remembers which session reads a timeline.
+type task struct {
+	s    *session
+	used time.Time
+}
+
+const taskTTL = 15 * time.Minute
+
+// pick returns a session that can run op, or why there is none; the caller
+// releases it. The pages of one task stay on one session while it has
+// requests left. Otherwise the session with the fewest requests under way is
+// taken, then the one with the most left, then the least recently used. With
+// first set only the first token counts.
+func (p *pool) pick(op, key string, first bool) (*session, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.sessions) == 0 {
@@ -130,29 +172,47 @@ func (p *pool) pick(op string, first bool) (*session, error) {
 	now := time.Now()
 	var best *session
 	var bestUsed, reset time.Time
+	var bestBusy, bestLeft int
+	mine := p.tasks[key].s // nil without a task
 	var refused error
 	for _, s := range sessions {
 		s.mu.Lock()
-		used, until := s.used, s.limited[op]
+		used, busy, left, until := s.used, s.busy, s.left(op, now), s.quota[op].reset
 		bad := !s.refused.IsZero() && now.Sub(s.refused) < refusedFor
 		why := s.why
 		s.mu.Unlock()
 		switch {
 		case bad:
 			refused = why
-		case until.After(now):
+		case left <= 0:
 			if reset.IsZero() || until.Before(reset) {
 				reset = until
 			}
-		case best == nil || used.Before(bestUsed):
-			best, bestUsed = s, used
+		case s == mine:
+			best, bestBusy, bestLeft = s, -1, 0 // nothing beats it
+		case best == nil || cmp.Or(cmp.Compare(busy, bestBusy), cmp.Compare(bestLeft, left), used.Compare(bestUsed)) < 0:
+			best, bestBusy, bestLeft, bestUsed = s, busy, left, used
 		}
 	}
 	switch {
 	case best != nil:
 		best.mu.Lock()
 		best.used = now
+		best.busy++
+		// Count it now, so that concurrent requests don't overrun the limit.
+		if q := best.quota[op]; q.reset.After(now) {
+			q.left--
+			best.quota[op] = q
+		}
 		best.mu.Unlock()
+		if key != "" {
+			for k, t := range p.tasks {
+				if now.Sub(t.used) > taskTTL {
+					delete(p.tasks, k)
+				}
+			}
+			p.tasks[key] = task{best, now}
+		}
 		return best, nil
 	case !reset.IsZero():
 		return nil, &RateLimitError{Reset: reset}
@@ -178,9 +238,9 @@ func (p *pool) status() []TokenStatus {
 		if !s.refused.IsZero() && now.Sub(s.refused) < refusedFor {
 			st.Err = s.why
 		}
-		for _, until := range s.limited {
-			if until.After(now) && until.After(st.LimitedUntil) {
-				st.LimitedUntil = until
+		for _, q := range s.quota {
+			if q.left <= 0 && q.reset.After(now) && q.reset.After(st.LimitedUntil) {
+				st.LimitedUntil = q.reset
 			}
 		}
 		s.mu.Unlock()

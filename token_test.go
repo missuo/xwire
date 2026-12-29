@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -87,6 +89,9 @@ func TestAPI(t *testing.T) {
 type fakeX struct {
 	answer map[string]int
 	calls  []string
+	left   map[string]int // requests left, if set
+	hold   chan struct{}  // if set, answers wait for it
+	mu     sync.Mutex
 }
 
 func (f *fakeX) client(t *testing.T, src Source) *Client {
@@ -96,7 +101,26 @@ func (f *fakeX) client(t *testing.T, src Source) *Client {
 			return
 		}
 		ck, _ := r.Cookie("auth_token")
+		f.mu.Lock()
 		f.calls = append(f.calls, ck.Value)
+		if f.left != nil {
+			f.left[ck.Value]--
+			w.Header().Set("X-Rate-Limit-Remaining", strconv.Itoa(max(f.left[ck.Value], 0)))
+			w.Header().Set("X-Rate-Limit-Reset", strconv.FormatInt(time.Now().Add(10*time.Minute).Unix(), 10))
+			if f.left[ck.Value] < 0 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				f.mu.Unlock()
+				return
+			}
+		}
+		f.mu.Unlock()
+		if f.hold != nil {
+			<-f.hold
+		}
+		if !strings.Contains(r.URL.Path, "/User") || strings.Contains(r.URL.Path, "/UserTweets") {
+			_, _ = w.Write([]byte(page))
+			return
+		}
 		switch a := f.answer[ck.Value]; a {
 		case 0:
 			_, _ = w.Write([]byte(`{"data":{"user":{"result":{"rest_id":"1","core":{"screen_name":"` + ck.Value + `"}}}}}`))
@@ -195,3 +219,61 @@ func TestRefresh(t *testing.T) {
 }
 
 const jsEnvelope = `{"v":1,"alg":"A256GCM","nonce":"5SxPPBVitmge85iR","data":"LuOHeSsOMwIAr6ZdRPxlrQRbfS8XNUW50mL9ZENIWKgfTHSu1dZJ/XfIbIItjm3LE3E73Tj0b7I2hAT8JBpBDUnr"}`
+
+// One timeline uses up a token before it moves on, and no request is wasted
+// on a 429; a second timeline goes to another token.
+func TestQuota(t *testing.T) {
+	f := &fakeX{left: map[string]int{"a": 3, "b": 9, "c": 2}}
+	c := f.client(t, Static("a,b,c"))
+	read := func(user string, pages int) {
+		t.Helper()
+		for i := range pages {
+			if _, err := c.Tweets(ctx, user, strconv.Itoa(i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	read("1", 2)
+	read("2", 2)
+	read("1", 4)
+	if s := strings.Join(f.calls, ""); s != "aabbaccb" {
+		t.Error(s)
+	}
+	read("3", 6)
+	var limit *RateLimitError
+	if _, err := c.Tweets(ctx, "3", ""); !errors.As(err, &limit) || len(f.calls) != 14 {
+		t.Error(err, len(f.calls), f.calls)
+	}
+}
+
+// Parallel calls run at once, spread evenly.
+func TestParallel(t *testing.T) {
+	f := &fakeX{hold: make(chan struct{})}
+	c := f.client(t, Static("a,b,c"))
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Go(func() {
+			if _, err := c.Tweets(ctx, strconv.Itoa(i), ""); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	n := map[string]int{}
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		f.mu.Lock()
+		if len(f.calls) == 6 {
+			for _, s := range f.calls {
+				n[s]++
+			}
+		}
+		f.mu.Unlock()
+		if len(n) > 0 {
+			break
+		}
+	}
+	close(f.hold)
+	wg.Wait()
+	if n["a"] != 2 || n["b"] != 2 || n["c"] != 2 {
+		t.Error("not six at once, two per token:", n)
+	}
+}

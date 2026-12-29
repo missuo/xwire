@@ -110,7 +110,7 @@ func New(source Source, opts ...Option) *Client {
 	for _, o := range opts {
 		o(c)
 	}
-	c.pool = &pool{source: source, warn: func(msg string, args ...any) { c.log.Warn(msg, args...) }}
+	c.pool = &pool{source: source, tasks: map[string]task{}, warn: func(msg string, args ...any) { c.log.Warn(msg, args...) }}
 	return c
 }
 
@@ -145,16 +145,17 @@ func (e apiErrors) err() error {
 	return fmt.Errorf("X: %s (code %d)", e[0].Message, e[0].Code)
 }
 
-// query runs a GraphQL query. When X limits or refuses a token it goes on
+// query runs a GraphQL query. Queries with the same key, if any, are pages of
+// one timeline. When X limits or refuses a token it goes on
 // with the next one. parse reads the response; its errors count as well, as X
 // reports some with a status of 200. With first set only the first token is
 // used, for what belongs to its account.
-func (c *Client) query(ctx context.Context, op string, vars map[string]any, features, toggles map[string]bool, first bool, parse func([]byte) error) error {
+func (c *Client) query(ctx context.Context, op, key string, vars map[string]any, features, toggles map[string]bool, first bool, parse func([]byte) error) error {
 	if _, err := c.pool.refresh(ctx, false); err != nil {
 		return err
 	}
 	for {
-		s, err := c.pool.pick(op, first)
+		s, err := c.pool.pick(op, key, first)
 		if err != nil {
 			var limit *RateLimitError
 			if errors.As(err, &limit) {
@@ -171,13 +172,15 @@ func (c *Client) query(ctx context.Context, op string, vars map[string]any, feat
 				return rerr
 			}
 			if again {
-				if _, perr := c.pool.pick(op, first); perr == nil {
+				if s, perr := c.pool.pick(op, key, first); perr == nil {
+					s.release()
 					continue
 				}
 			}
 			return err
 		}
 		body, err := c.queryAs(ctx, s, op, vars, features, toggles)
+		s.release()
 		if err == nil {
 			err = parse(body)
 		}
@@ -187,7 +190,7 @@ func (c *Client) query(ctx context.Context, op string, vars map[string]any, feat
 			if limit.Reset.IsZero() {
 				limit.Reset = time.Now().Add(15 * time.Minute)
 			}
-			s.limit(op, limit.Reset)
+			s.setQuota(op, 0, limit.Reset)
 			c.log.Info("rate limited", "token", s.token.name(), "operation", op, "until", limit.Reset)
 		case errors.Is(err, ErrAuth), errors.Is(err, ErrLocked):
 			s.refuse(err)
@@ -209,7 +212,7 @@ func (c *Client) queryAs(ctx context.Context, s *session, op string, vars map[st
 		id := c.queryIDs[op]
 		c.mu.Unlock()
 		path := "/i/api/graphql/" + id + "/" + op
-		body, status, reset, err := c.get(ctx, s, path, q)
+		body, status, reset, err := c.get(ctx, s, op, path, q)
 		if err != nil {
 			return nil, err
 		}
@@ -246,7 +249,7 @@ func (c *Client) queryAs(ctx context.Context, s *session, op string, vars map[st
 }
 
 // get sends one signed-in API request.
-func (c *Client) get(ctx context.Context, s *session, path string, q url.Values) (body []byte, status int, reset time.Time, err error) {
+func (c *Client) get(ctx context.Context, s *session, op, path string, q url.Values) (body []byte, status int, reset time.Time, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path+"?"+q.Encode(), nil)
 	if err != nil {
 		return nil, 0, reset, err
@@ -297,7 +300,11 @@ func (c *Client) get(ctx context.Context, s *session, path string, q url.Values)
 			s.setCT0(ck.Value)
 		}
 	}
-	return body, resp.StatusCode, rateLimitReset(resp.Header), err
+	reset = rateLimitReset(resp.Header)
+	if left, err := strconv.Atoi(resp.Header.Get("X-Rate-Limit-Remaining")); err == nil && resp.StatusCode == http.StatusOK && !reset.IsZero() {
+		s.setQuota(op, left, reset)
+	}
+	return body, resp.StatusCode, reset, err
 }
 
 func (c *Client) guestToken(ctx context.Context, s *session) (string, error) {
